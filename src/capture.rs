@@ -35,6 +35,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 
+#[cfg(feature = "cut-detection")]
+use crate::cut_detection::CutDetector;
+
 type FrameReply = oneshot::Sender<Result<Vec<u8>, CaptureError>>;
 
 pub struct CaptureState {
@@ -56,20 +59,31 @@ impl CaptureState {
         Ok(Self { requests })
     }
 
+    #[cfg(not(feature = "cut-detection"))]
     pub async fn capture_png_after(&self, delay: Duration) -> Result<Vec<u8>, CaptureError> {
-        let (reply, response) = oneshot::channel();
-        self.requests
-            .send(CaptureRequest {
-                not_before: Instant::now() + delay,
-                reply,
-            })
-            .await
-            .map_err(|_| CaptureError::WorkerStopped)?;
+        self.request_frame(delay).await
+    }
 
-        tokio::time::timeout(FRAME_TIMEOUT + delay, response)
-            .await
-            .map_err(|_| CaptureError::Timeout)?
-            .map_err(|_| CaptureError::WorkerStopped)?
+    #[cfg(feature = "cut-detection")]
+    pub async fn capture_png_on_cut(&self) -> Result<Vec<u8>, CaptureError> {
+        self.request_frame(Duration::ZERO).await
+    }
+
+    async fn request_frame(&self, delay: Duration) -> Result<Vec<u8>, CaptureError> {
+        let (reply, response) = oneshot::channel();
+        log::debug!("Spout capture requested: delay={delay:?}");
+        tokio::time::timeout(FRAME_TIMEOUT + delay, async {
+            self.requests
+                .send(CaptureRequest {
+                    not_before: Instant::now() + delay,
+                    reply,
+                })
+                .await
+                .map_err(|_| CaptureError::WorkerStopped)?;
+            response.await.map_err(|_| CaptureError::WorkerStopped)?
+        })
+        .await
+        .map_err(|_| CaptureError::Timeout)?
     }
 }
 
@@ -105,7 +119,7 @@ impl Display for CaptureError {
         match self {
             Self::Timeout => write!(
                 formatter,
-                "no Spout frame arrived before the capture timeout"
+                "Spout capture did not complete before the timeout"
             ),
             Self::WorkerStopped => write!(formatter, "the Spout capture worker stopped"),
             Self::D3d(error) => write!(formatter, "Direct3D Spout receive failed: {error}"),
@@ -123,11 +137,14 @@ fn capture_worker(mut requests: mpsc::Receiver<CaptureRequest>) {
     let mut pending = VecDeque::new();
     let mut reader = None;
     let mut last_reader_error = None;
+    #[cfg(feature = "cut-detection")]
+    let mut detector = CutDetector::default();
 
     loop {
         while let Ok(request) = requests.try_recv() {
             pending.push_back(request);
         }
+        pending.retain(|request| !request.reply.is_closed());
         if pending.is_empty() {
             match requests.blocking_recv() {
                 Some(request) => pending.push_back(request),
@@ -146,6 +163,12 @@ fn capture_worker(mut requests: mpsc::Receiver<CaptureRequest>) {
         if reader.is_none() {
             match create_reader() {
                 Ok(new_reader) => {
+                    log::debug!(
+                        "Spout reader connected: {}x{}, format={}",
+                        new_reader.width,
+                        new_reader.height,
+                        new_reader.dxgi_format
+                    );
                     last_reader_error = None;
                     reader = Some(new_reader);
                 }
@@ -167,12 +190,30 @@ fn capture_worker(mut requests: mpsc::Receiver<CaptureRequest>) {
         };
         match dx_reader.read_frame() {
             Ok(Some(())) => {
+                #[cfg(feature = "cut-detection")]
+                match detector.observe(
+                    dx_reader.width,
+                    dx_reader.height,
+                    dx_reader.dxgi_format,
+                    &dx_reader.scratch,
+                ) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        let request = pending.pop_front().expect("queue front exists");
+                        let _ = request.reply.send(Err(error));
+                        continue;
+                    }
+                }
                 let result = encode_png(
                     dx_reader.width,
                     dx_reader.height,
                     dx_reader.dxgi_format,
                     &dx_reader.scratch,
                 );
+                if let Ok(png) = &result {
+                    log::debug!("Spout capture returning {} PNG bytes", png.len());
+                }
                 let request = pending.pop_front().expect("queue front exists");
                 let _ = request.reply.send(result);
             }

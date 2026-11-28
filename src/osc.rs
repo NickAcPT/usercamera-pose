@@ -1,6 +1,9 @@
 use std::sync::{Arc, RwLock};
 
-use crate::pose::{CameraPose, SharedPoseState};
+use crate::{
+    live::LiveState,
+    pose::{CameraPose, SharedPoseState},
+};
 use vrchat_osc::{
     Error, VRChatOSC,
     models::{OscNode, OscRootNode, OscValue},
@@ -139,10 +142,13 @@ pub async fn register_usercamera_service(
     vrchat_osc: &VRChatOSC,
     pose_state: SharedPoseState,
     camera_stream_state: Arc<CameraStreamState>,
+    live_state: Arc<LiveState>,
 ) -> Result<(), Error> {
-    let root_node = OscRootNode::new().with_usercamera();
+    // Advertising /avatar makes VRChat send every avatar parameter change to this service.
+    let root_node = OscRootNode::new().with_usercamera().with_avatar();
     vrchat_osc
         .register(SERVICE_NAME, root_node, move |packet| {
+            live_state.publish_packet(&packet);
             let OscPacket::Message(message) = packet else {
                 return;
             };

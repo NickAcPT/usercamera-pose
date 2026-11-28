@@ -1,22 +1,27 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+
+#[cfg(not(feature = "cut-detection"))]
+use std::time::Duration;
 
 use axum::{
     Router,
     extract::{
-        Path, State,
+        Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tower_http::cors::{Any, CorsLayer};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     capture::CaptureState,
+    live::{self, LiveMessage, LiveState},
     osc::{self, CameraStreamState},
     parameters::{self, SendError},
     pose::{CameraPose, SharedPoseState},
@@ -31,7 +36,8 @@ use crate::{
         get_parameter_value,
         set_parameter,
         capture_camera_pose,
-        camera_pose_websocket
+        camera_pose_websocket,
+        live_osc_websocket
     ),
     components(schemas(CameraPose)),
     info(title = "User Camera Pose API", version = "0.1.0")
@@ -44,6 +50,8 @@ struct ApiState {
     vrchat_osc: Arc<vrchat_osc::VRChatOSC>,
     capture_state: Arc<CaptureState>,
     camera_stream_state: Arc<CameraStreamState>,
+    live_state: Arc<LiveState>,
+    #[cfg(not(feature = "cut-detection"))]
     capture_delay: Duration,
     capture_request_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -53,7 +61,8 @@ pub fn router(
     vrchat_osc: Arc<vrchat_osc::VRChatOSC>,
     capture_state: Arc<CaptureState>,
     camera_stream_state: Arc<CameraStreamState>,
-    capture_delay: Duration,
+    live_state: Arc<LiveState>,
+    #[cfg(not(feature = "cut-detection"))] capture_delay: Duration,
 ) -> Router {
     Router::new()
         .route(
@@ -61,6 +70,7 @@ pub fn router(
             get(get_camera_pose).post(set_camera_pose),
         )
         .route("/osc", get(get_parameters))
+        .route("/osc/ws", get(live_osc_websocket))
         .route(
             "/osc/{*parameter}",
             get(get_parameter_value).post(set_parameter),
@@ -79,7 +89,9 @@ pub fn router(
             vrchat_osc,
             capture_state,
             camera_stream_state,
+            live_state,
             capture_request_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(not(feature = "cut-detection"))]
             capture_delay,
         })
 }
@@ -296,19 +308,17 @@ async fn capture_camera_pose(
     }
     state.pose_state.update(camera_pose);
 
-    // Spout carries no pose metadata. Wait for the configured delay after moving the camera,
-    // then capture the next frame it publishes.
-    let png = state
-        .capture_state
-        .capture_png_after(state.capture_delay)
-        .await
-        .map_err(|error| {
-            log::error!("Failed to capture Spout frame: {error}");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Spout did not produce a camera frame".to_owned(),
-            )
-        })?;
+    #[cfg(not(feature = "cut-detection"))]
+    let capture = state.capture_state.capture_png_after(state.capture_delay);
+    #[cfg(feature = "cut-detection")]
+    let capture = state.capture_state.capture_png_on_cut();
+    let png = capture.await.map_err(|error| {
+        log::error!("Failed to capture Spout frame: {error}");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Spout did not produce a camera frame".to_owned(),
+        )
+    })?;
     Ok((
         [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
         png,
@@ -347,6 +357,84 @@ async fn stream_camera_poses(
                 log::warn!("Camera pose websocket skipped {skipped} updates");
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LiveQuery {
+    /// Only addresses starting with this prefix (default: everything).
+    prefix: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/osc/ws",
+    params(("prefix" = Option<String>, Query, description = "Only stream addresses starting with this prefix, e.g. /avatar/parameters.")),
+    responses((status = 101, description = "First a snapshot of VRChat's current /avatar values ({\"type\":\"snapshot\",\"t\",\"values\":{address: value}}; values is empty when VRChat's OSCQuery is unavailable), then every OSC message VRChat sends, as it arrives: {\"type\":\"message\",\"t\",\"address\",\"value\"}. t is the receive time in Unix milliseconds."))
+)]
+async fn live_osc_websocket(
+    websocket: WebSocketUpgrade,
+    State(state): State<ApiState>,
+    Query(query): Query<LiveQuery>,
+) -> Response {
+    // Subscribe before the snapshot is queried so no change falls between the two.
+    let messages = state.live_state.subscribe();
+    let prefix = query.prefix.unwrap_or_default();
+    websocket.on_upgrade(move |socket| stream_live_osc(socket, state, messages, prefix))
+}
+
+async fn stream_live_osc(
+    mut socket: WebSocket,
+    state: ApiState,
+    mut messages: tokio::sync::broadcast::Receiver<Arc<LiveMessage>>,
+    prefix: String,
+) {
+    let t = live::unix_ms();
+    let mut values = std::collections::BTreeMap::new();
+    match parameters::get(&state.vrchat_osc, "/avatar").await {
+        Ok(Some(node)) => live::flatten_values(&node, &mut values),
+        Ok(None) => log::warn!("Live OSC snapshot: VRChat's OSCQuery service is unavailable"),
+        Err(error) => log::warn!("Live OSC snapshot: unable to query VRChat: {error}"),
+    }
+    values.retain(|address, _| address.starts_with(&prefix));
+    let snapshot = json!({ "type": "snapshot", "t": t, "values": values }).to_string();
+    if socket.send(Message::Text(snapshot.into())).await.is_err() {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            received = messages.recv() => match received {
+                Ok(message) => {
+                    if !message.address.starts_with(&prefix) {
+                        continue;
+                    }
+                    let text = json!({
+                        "type": "message",
+                        "t": message.t,
+                        "address": message.address,
+                        "value": message.value,
+                    })
+                    .to_string();
+                    if let Err(error) = socket.send(Message::Text(text.into())).await {
+                        log::debug!("Live OSC websocket closed with an error: {error}");
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    log::warn!("Live OSC websocket skipped {skipped} messages");
+                    let text = json!({ "type": "lagged", "t": live::unix_ms(), "skipped": skipped }).to_string();
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            },
         }
     }
 }
